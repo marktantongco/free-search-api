@@ -1,7 +1,10 @@
 """MCP server: gives Claude Desktop, Cursor, Windsurf, etc. free web search + page reading.
 
 freesearch mcp                                  # stdio (for desktop apps)
-freesearch mcp --transport streamable-http      # http://localhost:8001/mcp
+freesearch mcp --transport streamable-http      # http://127.0.0.1:8001/mcp
+
+The HTTP transport does not use the REST API's auth/rate-limit middleware.
+Keep it on localhost or place it behind an authenticated reverse proxy.
 """
 
 from __future__ import annotations

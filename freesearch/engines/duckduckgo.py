@@ -15,10 +15,15 @@ def unwrap_ddg(href: str) -> str:
     """//duckduckgo.com/l/?uddg=<encoded target>&rut=... -> target."""
     if href.startswith("//"):
         href = "https:" + href
-    parsed = urlparse(href)
-    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+    try:
+        parsed = urlparse(href)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return href
+    is_ddg = host == "duckduckgo.com" or host.endswith(".duckduckgo.com")
+    if parsed.scheme in ("http", "https") and is_ddg and parsed.path.startswith("/l/"):
         target = parse_qs(parsed.query).get("uddg")
-        if target:
+        if target and target[0].startswith(("http://", "https://")):
             return target[0]
     return href
 

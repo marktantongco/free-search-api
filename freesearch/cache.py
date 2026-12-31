@@ -30,7 +30,10 @@ class MemoryCache:
         return value
 
     async def set(self, key: str, value: str, ttl: int) -> None:
-        if ttl <= 0 or self.max_items <= 0:
+        if ttl <= 0:
+            self._data.pop(key, None)
+            return
+        if self.max_items <= 0:
             return
         self._data[key] = (time.monotonic() + ttl, value)
         self._data.move_to_end(key)
@@ -59,9 +62,10 @@ class RedisCache:  # pragma: no cover - needs a Redis server
             return None
 
     async def set(self, key: str, value: str, ttl: int) -> None:
-        if ttl <= 0:
-            return
         try:
+            if ttl <= 0:
+                await self._r.delete(f"freesearch:{key}")
+                return
             await self._r.set(f"freesearch:{key}", value, ex=ttl)
         except Exception:
             pass

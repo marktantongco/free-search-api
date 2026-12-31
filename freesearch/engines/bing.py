@@ -14,17 +14,29 @@ SAFE = {"strict": "strict", "moderate": "moderate", "off": "off"}
 
 def unwrap_bing(href: str) -> str:
     """https://www.bing.com/ck/a?...&u=a1<base64url> -> original URL."""
-    parsed = urlparse(href)
-    if not (parsed.netloc.endswith("bing.com") and parsed.path.startswith("/ck/a")):
+    try:
+        parsed = urlparse(href)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return href
+    is_bing = host == "bing.com" or host.endswith(".bing.com")
+    if not (
+        parsed.scheme in ("http", "https")
+        and is_bing
+        and (parsed.path == "/ck/a" or parsed.path.startswith("/ck/a/"))
+    ):
         return href
     u = parse_qs(parsed.query).get("u", [""])[0]
     if len(u) <= 2:
         return href
     b64 = u[2:]
     try:
-        return base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()
-    except Exception:
+        target = base64.b64decode(
+            b64 + "=" * (-len(b64) % 4), altchars=b"-_", validate=True
+        ).decode()
+    except (ValueError, UnicodeError):
         return href
+    return target if target.startswith(("http://", "https://")) else href
 
 
 class Bing(Engine):

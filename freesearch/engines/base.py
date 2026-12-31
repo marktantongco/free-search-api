@@ -19,6 +19,7 @@ from lxml import html as lxml_html
 
 from ..http import HttpClient, Response
 from ..models import Result, SearchRequest
+from ..regions import split_region as split_region
 
 
 class EngineError(Exception):
@@ -124,19 +125,6 @@ def first(*node_lists: list[Any]) -> Any:
         if len(nodes):
             return nodes[0]
     return None
-
-
-def split_region(region: str) -> tuple[str, str]:
-    """'us-en' -> ('us', 'en'). Tolerates 'en-US' and bare 'en'."""
-    parts = region.lower().replace("_", "-").split("-")
-    if len(parts) == 1:
-        return ("us", parts[0] or "en")
-    a, b = parts[0], parts[1]
-    # Accept both <country>-<lang> and <lang>-<country>
-    langs = {"en", "de", "fr", "es", "it", "pt", "nl", "ru", "ja", "zh", "ko", "hi", "ar", "pl", "tr", "sv"}
-    if a in langs and b not in langs:
-        return (b, a)
-    return (a, b)
 
 
 _DATE_PREFIX = re.compile(

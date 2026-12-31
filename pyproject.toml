@@ -46,6 +46,8 @@ packages = ["freesearch"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
 markers = ["live: hits real search engines (deselect with -m 'not live')"]
 addopts = "-m 'not live'"
 

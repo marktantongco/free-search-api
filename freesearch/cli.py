@@ -35,9 +35,11 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("serve", help="run the HTTP API server")
-    s.add_argument("--host", default="0.0.0.0")
+    s.add_argument("--host", default="127.0.0.1", help="bind address (use 0.0.0.0 only with protection)")
     s.add_argument("--port", type=int, default=8000)
-    s.add_argument("--workers", type=int, default=1)
+    s.add_argument(
+        "--workers", type=int, default=1, help="use Redis for shared cache/limits; health stays per-worker"
+    )
     s.add_argument("--reload", action="store_true")
 
     for name in ("search", "news"):
@@ -98,7 +100,10 @@ def main(argv: list[str] | None = None) -> None:
             elif args.cmd == "engines":
                 print(json.dumps(fs.engine_status(), indent=2))
 
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
 
 
 if __name__ == "__main__":

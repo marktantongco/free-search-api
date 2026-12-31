@@ -120,7 +120,7 @@ curl "http://localhost:8000/search?q=fastapi+tutorial&max_results=5&include_answ
 | `mode` | `full` | `full` merges every engine; `fast` returns the first engine with enough results |
 | `include_answer` | `false` | Add an instant answer |
 | `include_raw_content` | `false` | Fetch every result page and include its content as Markdown |
-| `include_domains` / `exclude_domains` | – | Comma-separated domain filters |
+| `include_domains` / `exclude_domains` | – | Comma-separated domain filters (up to 20 each) |
 
 ```jsonc
 {
@@ -196,7 +196,7 @@ Add this to `claude_desktop_config.json` (or the MCP settings in Cursor or Winds
 }
 ```
 
-For remote agents, `freesearch mcp --transport streamable-http --port 8001` serves MCP over HTTP at `/mcp`.
+For local HTTP use, `freesearch mcp --transport streamable-http --port 8001` serves MCP at `/mcp` on `127.0.0.1`. **The MCP HTTP transport does not apply the REST API's API-key or rate-limit middleware.** Keep it on localhost, or put it behind an authenticated reverse proxy; do not expose it directly to the internet. Use `--host` only when you have added appropriate network protection.
 
 ## ⚙️ Configuration
 
@@ -208,14 +208,20 @@ Set these as environment variables or in a `.env` file. See [`.env.example`](.en
 | `FREESEARCH_NEWS_ENGINES` | `bing_news,google_news` | Default news engines |
 | `FREESEARCH_TIMEOUT` | `6` | Per-engine timeout in seconds |
 | `FREESEARCH_API_KEYS` | – | Comma-separated keys. Empty means no auth |
-| `FREESEARCH_RATE_LIMIT` | `0` | Requests per minute per key or IP. `0` means unlimited |
-| `FREESEARCH_PROXIES` | – | `http://…,socks5h://…` rotated round-robin |
+| `FREESEARCH_RATE_LIMIT` | `0` | Requests per minute per authenticated key or IP. `0` means unlimited |
+| `FREESEARCH_PROXIES` | – | `http://…,socks5h://…` rotated round-robin for search requests |
 | `FREESEARCH_CACHE_TTL` | `3600` | Cache lifetime in seconds. `0` disables the cache |
-| `FREESEARCH_REDIS_URL` | – | Use Redis instead of the in-memory cache |
+| `FREESEARCH_CACHE_SIZE` | `4096` | Maximum in-memory cache entries |
+| `FREESEARCH_REDIS_URL` | – | Use Redis for the cache and a shared multi-worker rate limiter |
 | `FREESEARCH_SEARXNG_URL` | – | Add your own SearXNG instance as an engine |
 | `FREESEARCH_CORS_ORIGINS` | `*` | Allowed CORS origins |
+| `FREESEARCH_EXTRACT_CONCURRENCY` | `5` | Parallel page extractions |
+| `FREESEARCH_EXTRACT_MAX_CHARS` | `20000` | Maximum extracted characters per page |
+| `WORKERS` | `1` | Docker server workers; use Redis when greater than one |
 
-Clients can send API keys as `Authorization: Bearer <key>`, `X-API-Key`, `X-Subscription-Token` (Brave), `?api_key=`, or `api_key` in the JSON body (Tavily).
+Clients can send API keys as `Authorization: Bearer <key>`, `X-API-Key`, `X-Subscription-Token` (Brave), `?api_key=`, or `api_key` in the JSON body (Tavily). Regions are validated as country/language codes (both `us-en` and `en-US` are accepted). Public page extraction resolves and pins public IP addresses and checks every redirect; it uses a direct connection rather than a DNS-resolving proxy.
+
+When running multiple workers, set `FREESEARCH_REDIS_URL` so both the cache and rate limiter are shared. Without Redis, the default is one worker; a reverse proxy can provide an additional shared limit at the network edge. Circuit-breaker health remains per-worker and is advisory rather than globally synchronized; use one worker when strict failover behavior matters.
 
 ## 🧠 How it works
 
@@ -277,7 +283,7 @@ When you expose the server to the internet, set `FREESEARCH_API_KEYS`.
 
 **Why not just use SearXNG?** SearXNG is great. FreeSearch is smaller and API-first: it's MIT-licensed, ships with compatible endpoints for the major paid APIs, an MCP server and page extraction, and its JSON API is on by default. It can also use your SearXNG instance as one of its engines.
 
-**Can I use it in production?** Yes. Run several workers with Redis caching and API keys, and add proxies if you have high volume.
+**Can I use it in production?** Yes. Run several workers with Redis caching and a shared rate limiter, API keys, and proxies if you have high volume. Keep the CLI's default loopback bind unless the server is intentionally protected.
 
 ## 🛠 Development
 
