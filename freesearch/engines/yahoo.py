@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from urllib.parse import unquote_plus
+from urllib.parse import unquote_plus, urlparse
 
 from ..models import Result, SearchRequest
 from .base import Engine, RequestSpec, first, node_text, parse_html, split_date_prefix
@@ -13,11 +13,18 @@ SAFE = {"strict": "r", "moderate": "i", "off": "p"}
 
 def unwrap_yahoo(href: str) -> str:
     """https://r.search.yahoo.com/.../RU=<encoded>/RK=.../RS=... -> target."""
-    if "/RU=" not in href:
+    try:
+        parsed = urlparse(href)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
         return href
-    target = href.split("/RU=", 1)[1]
+    is_yahoo = host == "yahoo.com" or host.endswith(".yahoo.com")
+    if parsed.scheme not in ("http", "https") or not is_yahoo or "/RU=" not in parsed.path:
+        return href
+    target = parsed.path.split("/RU=", 1)[1]
     target = target.split("/RK=", 1)[0].split("/RS=", 1)[0]
-    return unquote_plus(target)
+    target = unquote_plus(target)
+    return target if target.startswith(("http://", "https://")) else href
 
 
 class Yahoo(Engine):

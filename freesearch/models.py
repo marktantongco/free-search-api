@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .regions import normalize_region
+
+_DOMAIN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 SafeSearch = Literal["off", "moderate", "strict"]
 TimeRange = Literal["day", "week", "month", "year"]
@@ -30,6 +35,33 @@ class SearchRequest(BaseModel):
     include_raw_content: bool = Field(False, description="Fetch every result page and return its main text as Markdown")
     include_domains: list[str] | None = None
     exclude_domains: list[str] | None = None
+
+    @field_validator("region")
+    @classmethod
+    def validate_region(cls, value: str) -> str:
+        return normalize_region(value)
+
+    @field_validator("include_domains", "exclude_domains")
+    @classmethod
+    def validate_domains(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) > 20:
+            raise ValueError("at most 20 domain filters are allowed")
+        normalized: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("domain filters must be strings")
+            domain = item.strip().lower().removeprefix("www.").rstrip(".")
+            labels = domain.split(".")
+            if (
+                not domain
+                or len(domain) > 253
+                or any(not _DOMAIN_LABEL.fullmatch(label) for label in labels)
+            ):
+                raise ValueError(f"invalid domain filter: {item}")
+            normalized.append(domain)
+        return normalized or None
 
 
 class Result(BaseModel):

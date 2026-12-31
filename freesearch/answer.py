@@ -35,7 +35,10 @@ async def instant_answer(client: HttpClient, query: str, region: str = "us-en") 
     except HttpError:
         pass
     # Fallback: best-matching Wikipedia article summary
-    _c, lang = split_region(region)
+    try:
+        _c, lang = split_region(region)
+    except ValueError:
+        return None
     headers = {"User-Agent": USER_AGENT, "Api-User-Agent": USER_AGENT}
     try:
         resp = await client.get(

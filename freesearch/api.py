@@ -1,15 +1,17 @@
 """FastAPI application: native API + drop-in compatible endpoints for popular search APIs."""
 
+import hashlib
 import time
-from collections import defaultdict
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__
 from .config import Settings
@@ -31,7 +33,10 @@ TIME_ALIASES = {
 def _time(value: str | None) -> str | None:
     if not value:
         return None
-    return TIME_ALIASES.get(value.lower().strip())
+    normalized = value.lower().strip()
+    if normalized not in TIME_ALIASES:
+        raise HTTPException(status_code=422, detail="time_range must be day, week, month, or year")
+    return TIME_ALIASES[normalized]
 
 
 def _split(value: str | list[str] | None) -> list[str] | None:
@@ -45,35 +50,98 @@ def _split(value: str | list[str] | None) -> list[str] | None:
     return items or None
 
 
+def _bool(value: bool | str) -> bool:
+    if isinstance(value, bool):
+        return value
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    raise HTTPException(status_code=422, detail="boolean values must be true or false")
+
+
 class RateLimiter:
-    """Fixed one-minute window per client. In-process; use a reverse proxy for multi-node limits."""
+    """Bounded, fixed one-minute windows for an in-process limiter."""
 
-    def __init__(self, per_minute: int) -> None:
+    def __init__(self, per_minute: int, max_keys: int = 50000) -> None:
         self.per_minute = per_minute
-        self._hits: dict[str, list[float]] = defaultdict(lambda: [0.0, 0])
+        self.max_keys = max(1, max_keys)
+        self._hits: OrderedDict[str, list[float]] = OrderedDict()
 
-    def allow(self, client: str) -> bool:
+    async def allow(self, client: str) -> bool:
         if self.per_minute <= 0:
             return True
         now = time.monotonic()
-        window = self._hits[client]
-        if now - window[0] >= 60:
-            window[0], window[1] = now, 0
+        window = self._hits.get(client)
+        if window is None or now - window[0] >= 60:
+            window = [now, 0]
+            self._hits[client] = window
+        else:
+            self._hits.move_to_end(client)
         window[1] += 1
-        if len(self._hits) > 50000:  # bound memory
-            self._hits.clear()
+
+        # Never reset all clients at once: that lets an attacker erase other
+        # clients' limits.  Expire old entries first, then bound memory with
+        # least-recently-used eviction.
+        if len(self._hits) > self.max_keys:
+            expired = [key for key, value in self._hits.items() if now - value[0] >= 60]
+            for key in expired:
+                self._hits.pop(key, None)
+            while len(self._hits) > self.max_keys:
+                self._hits.popitem(last=False)
         return window[1] <= self.per_minute
+
+    async def aclose(self) -> None:
+        self._hits.clear()
+
+
+class RedisRateLimiter:
+    """Redis-backed limiter shared by all API workers."""
+
+    def __init__(self, url: str, per_minute: int) -> None:
+        try:
+            import redis.asyncio as redis
+        except ImportError as exc:
+            raise RuntimeError("pip install 'free-search-api[redis]' to use a shared rate limiter") from exc
+        self.per_minute = per_minute
+        self._r = redis.from_url(url, decode_responses=True)
+
+    async def allow(self, client: str) -> bool:
+        if self.per_minute <= 0:
+            return True
+        window = int(time.time() // 60)
+        digest = hashlib.sha256(client.encode("utf-8")).hexdigest()
+        key = f"freesearch:rate:{window}:{digest}"
+        pipe = self._r.pipeline()
+        pipe.incr(key)
+        # The window key is short lived; refreshing its expiry also cleans up
+        # windows that were active at the end of a minute.
+        pipe.expire(key, 61)
+        count, _ = await pipe.execute()
+        return int(count) <= self.per_minute
+
+    async def aclose(self) -> None:
+        await self._r.aclose()
 
 
 def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    limiter = RateLimiter(settings.rate_limit)
+    if settings.rate_limit > 0 and settings.redis_url:
+        limiter: RateLimiter | RedisRateLimiter = RedisRateLimiter(settings.redis_url, settings.rate_limit)
+    else:
+        limiter = RateLimiter(settings.rate_limit)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.fs = fs or FreeSearch(settings)
-        yield
-        await app.state.fs.aclose()
+        try:
+            yield
+        finally:
+            try:
+                await app.state.fs.aclose()
+            finally:
+                await limiter.aclose()
 
     app = FastAPI(
         title="FreeSearch API",
@@ -86,8 +154,14 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
     )
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"])
 
+    @app.exception_handler(ValidationError)
+    async def validation_error(_request: Request, exc: ValidationError) -> JSONResponse:
+        # Compatibility endpoints construct SearchRequest inside the handler;
+        # FastAPI's normal request validation handler does not see that error.
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+
     async def auth(request: Request) -> None:
-        """Accepts every auth style the compatible APIs use, so existing clients just work."""
+        """Authenticate compatible clients and apply a stable rate-limit identity."""
         token = None
         h = request.headers
         authz = h.get("authorization", "")
@@ -101,10 +175,22 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
                     token = body.get("api_key")
             except Exception:
                 pass
-        if settings.api_keys and token not in settings.api_keys:
-            raise HTTPException(status_code=401, detail="invalid or missing API key")
-        client = token or (request.client.host if request.client else "anon")
-        if not limiter.allow(client):
+
+        if settings.api_keys:
+            if not isinstance(token, str) or token not in settings.api_keys:
+                raise HTTPException(status_code=401, detail="invalid or missing API key")
+            # Hash keys before storing them as limiter identities.  When auth is
+            # disabled, caller-supplied tokens must not become new identities.
+            client = "key:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+        else:
+            client = "ip:" + (request.client.host if request.client else "anon")
+
+        try:
+            allowed = await limiter.allow(client)
+        except Exception as exc:
+            # A broken shared limiter must not silently disable protection.
+            raise HTTPException(status_code=503, detail="rate limiter unavailable") from exc
+        if not allowed:
             raise HTTPException(status_code=429, detail="rate limit exceeded", headers={"Retry-After": "60"})
 
     def get_fs(request: Request) -> FreeSearch:
@@ -209,12 +295,12 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
 
     # ------------------------------------------------------------------ Tavily-compatible
     class TavilySearch(BaseModel):
-        query: str
+        query: str = Field(..., min_length=1, max_length=500)
         max_results: int = 5
         search_depth: str | None = None
         topic: str | None = "general"
         time_range: str | None = None
-        days: int | None = None
+        days: int | None = Field(None, ge=0)
         include_answer: bool | str = False
         include_raw_content: bool | str = False
         include_domains: list[str] | None = None
@@ -228,15 +314,19 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
         tr = _time(body.time_range)
         if not tr and body.days:
             tr = "day" if body.days <= 1 else "week" if body.days <= 7 else "month" if body.days <= 31 else "year"
+        region = body.country or "us-en"
+        if body.country and "-" not in body.country:
+            region = f"{body.country.lower()}-en"
         res = await run(
             fs_,
             SearchRequest(
                 q=body.query,
                 category="news" if body.topic == "news" else "web",
+                region=region,
                 max_results=max(1, min(body.max_results, 50)),
                 time_range=tr,  # type: ignore[arg-type]
-                include_answer=bool(body.include_answer),
-                include_raw_content=bool(body.include_raw_content),
+                include_answer=_bool(body.include_answer),
+                include_raw_content=_bool(body.include_raw_content),
                 include_domains=body.include_domains or None,
                 exclude_domains=body.exclude_domains or None,
             ),
@@ -277,7 +367,7 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
 
     # ------------------------------------------------------------------ Serper-compatible
     class SerperBody(BaseModel):
-        q: str
+        q: str = Field(..., min_length=1, max_length=500)
         num: int = 10
         page: int = 1
         gl: str | None = None
@@ -344,7 +434,7 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
     @app.get("/brave/res/v1/web/search", tags=["compat: Brave"], dependencies=[Auth])
     async def brave_web(
         fs_: FS,
-        q: str,
+        q: Annotated[str, Query(min_length=1, max_length=500)],
         count: Annotated[int, Query(ge=1, le=50)] = 10,
         offset: Annotated[int, Query(ge=0, le=9)] = 0,
         country: str = "us",
@@ -353,6 +443,8 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
         freshness: str | None = None,
     ) -> dict[str, Any]:
         tr = {"pd": "day", "pw": "week", "pm": "month", "py": "year"}.get(freshness or "")
+        if freshness and tr is None:
+            raise HTTPException(status_code=422, detail="freshness must be pd, pw, pm, or py")
         res = await run(
             fs_,
             SearchRequest(
@@ -386,7 +478,7 @@ def create_app(settings: Settings | None = None, fs: FreeSearch | None = None) -
     @app.get("/searxng/search", tags=["compat: SearXNG"], dependencies=[Auth])
     async def searxng_search(
         fs_: FS,
-        q: str,
+        q: Annotated[str, Query(min_length=1, max_length=500)],
         pageno: Annotated[int, Query(ge=1, le=10)] = 1,
         language: str = "en",
         time_range: str | None = None,

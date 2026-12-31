@@ -3,30 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
-import socket
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
-from .http import HttpClient, HttpError
+from .http import HttpClient, HttpError, resolve_public_url
 from .models import ExtractResult
 
 
 def _is_public_url(url: str) -> bool:
-    """Block SSRF: only http(s) URLs that resolve to public IP addresses."""
-    p = urlparse(url)
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return False
-    host = p.hostname
-    if host in ("localhost",) or host.endswith(".local") or host.endswith(".internal"):
-        return False
+    """Return whether a URL resolves exclusively to public IP addresses."""
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        return True  # resolution may happen through a proxy; let the fetch decide
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False
+        resolve_public_url(url)
+    except (ValueError, HttpError, OSError):
+        return False
     return True
 
 
@@ -76,14 +64,24 @@ def _retry_delay(value: str | None) -> float:
 
 
 async def extract_url(client: HttpClient, url: str, max_chars: int = 20000, timeout: float = 10.0) -> ExtractResult:
+    if max_chars <= 0:
+        raise ValueError("max_chars must be greater than zero")
     current = url
     retried = False
+    get_public = getattr(client, "get_public", None)
+    # Keep ordinary HTML pages usable while still placing a hard download cap.
+    max_bytes = min(2_000_000, max(1_000_000, max_chars * 4))
     for _hop in range(7):  # follow redirects manually so every hop is SSRF-checked
         if not await asyncio.to_thread(_is_public_url, current):
             return ExtractResult(url=current, ok=False, error="URL is not a public http(s) address")
         try:
-            resp = await client.get(current, timeout=timeout, allow_redirects=False)
-        except HttpError as exc:
+            if get_public is None:
+                # Small test/custom clients may only implement get(); production
+                # HttpClient uses get_public() to pin the validated addresses.
+                resp = await client.get(current, timeout=timeout, allow_redirects=False)
+            else:
+                resp = await get_public(current, timeout=timeout, allow_redirects=False, max_bytes=max_bytes)
+        except (HttpError, ValueError) as exc:
             return ExtractResult(url=current, ok=False, error=str(exc))
         if resp.status in RETRY_STATUSES and not retried:
             # One polite retry: sites such as Wikipedia rate-limit busy shared IPs briefly.

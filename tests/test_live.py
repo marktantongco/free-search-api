@@ -29,7 +29,11 @@ async def test_engine(fs, engine):
     report = res.engines[0]
     print(f"\n{engine}: ok={report.ok} results={report.results} {report.elapsed_ms}ms error={report.error}")
     if not report.ok:
-        pytest.skip(f"{engine} unavailable from this IP: {report.error}")
+        error = report.error or ""
+        unavailable = error.startswith(("blocked:", "HttpError:", "HTTP ", "timeout"))
+        if unavailable:
+            pytest.skip(f"{engine} unavailable from this IP: {error}")
+        pytest.fail(f"{engine} failed while parsing or executing: {error}")
     assert res.results, f"{engine} answered but returned no parsable results"
     assert all(r.url.startswith("http") and r.title for r in res.results)
 

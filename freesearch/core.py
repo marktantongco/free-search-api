@@ -114,11 +114,22 @@ class FreeSearch:
     def _engine_query(req: SearchRequest) -> SearchRequest:
         q = req.q
         if req.include_domains:
-            sites = " OR ".join(f"site:{d}" for d in req.include_domains[:5])
+            # SearchRequest validates and bounds this list; do not silently
+            # discard filters after the fifth entry.
+            sites = " OR ".join(f"site:{d}" for d in req.include_domains)
             q = f"{q} ({sites})" if len(req.include_domains) > 1 else f"{q} {sites}"
         if req.exclude_domains:
-            q += " " + " ".join(f"-site:{d}" for d in req.exclude_domains[:5])
+            q += " " + " ".join(f"-site:{d}" for d in req.exclude_domains)
         return req.model_copy(update={"q": q})
+
+    def _merge_results(self, by_engine: dict[str, list[Result]], req: SearchRequest) -> list[Result]:
+        weights = {name: self.engines[name].weight for name in by_engine}
+        merged = merge(by_engine, weights)
+        if req.include_domains:
+            merged = [r for r in merged if domain_matches(r.url, req.include_domains)]
+        if req.exclude_domains:
+            merged = [r for r in merged if not domain_matches(r.url, req.exclude_domains)]
+        return merged
 
     async def _run_engine(self, name: str, req: SearchRequest) -> tuple[str, list[Result], EngineReport]:
         engine = self.engines[name]
@@ -171,8 +182,14 @@ class FreeSearch:
             asyncio.create_task(instant_answer(self.client, req.q, req.region)) if req.include_answer else None
         )
         deadline = self.settings.timeout + 1.5
+        # Engine fan-out and post-processing have separate bounded budgets.  If
+        # engines use the full fan-out window, extraction/answer still get one
+        # timeout rather than being silently skipped.
+        deadline_at = started + deadline + self.settings.timeout
         try:
-            if req.mode == "fast":
+            if not tasks:
+                pass
+            elif req.mode == "fast":
                 for fut in asyncio.as_completed(tasks, timeout=deadline):
                     try:
                         name, results, report = await fut
@@ -181,7 +198,9 @@ class FreeSearch:
                     reports.append(report)
                     if results:
                         by_engine[name] = results
-                    if sum(len(v) for v in by_engine.values()) >= req.max_results:
+                    # Count unique, filtered results rather than raw engine
+                    # hits; duplicate URLs must not trigger early cancellation.
+                    if len(self._merge_results(by_engine, req)) >= req.max_results:
                         break
             else:
                 done, _pending = await asyncio.wait(tasks, timeout=deadline)
@@ -199,27 +218,36 @@ class FreeSearch:
             if n not in reported:
                 reports.append(EngineReport(name=n, ok=False, error="cancelled (enough results / deadline)"))
 
-        weights = {n: self.engines[n].weight for n in by_engine}
-        merged = merge(by_engine, weights)
-        if req.include_domains:
-            merged = [r for r in merged if domain_matches(r.url, req.include_domains)]
-        if req.exclude_domains:
-            merged = [r for r in merged if not domain_matches(r.url, req.exclude_domains)]
-        merged = merged[: req.max_results]
+        merged = self._merge_results(by_engine, req)[: req.max_results]
         for i, r in enumerate(merged, 1):
             r.position = i
 
         if req.include_raw_content and merged:
-            pages = await self.extract([r.url for r in merged])
+            remaining = max(0.0, deadline_at - time.perf_counter())
+            try:
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                pages = await asyncio.wait_for(self.extract([r.url for r in merged]), timeout=remaining)
+            except (asyncio.TimeoutError, TimeoutError):
+                pages = [
+                    ExtractResult(url=r.url, ok=False, error="extraction deadline exceeded") for r in merged
+                ]
             for r, page in zip(merged, pages, strict=False):
                 r.raw_content = page.content if page.ok else None
 
         answer = None
         if answer_task is not None:
+            remaining = max(0.0, deadline_at - time.perf_counter())
             try:
-                answer = await asyncio.wait_for(answer_task, timeout=self.settings.timeout)
+                if remaining <= 0:
+                    answer_task.cancel()
+                    raise asyncio.TimeoutError
+                answer = await asyncio.wait_for(answer_task, timeout=remaining)
             except Exception:  # noqa: BLE001
                 answer = None
+            finally:
+                if not answer_task.done():
+                    answer_task.cancel()
 
         order = {n: i for i, n in enumerate(names)}
         reports.sort(key=lambda r: order.get(r.name, 99))
